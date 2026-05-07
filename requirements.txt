@@ -1,0 +1,4 @@
+sqlalchemy
+mysql-connector-python
+thefuzz
+python-dotenv
