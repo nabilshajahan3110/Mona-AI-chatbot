@@ -27,127 +27,128 @@ DATABASE_URL = f"mysql+mysqlconnector://{DB_USER}:{DB_PASS}@{DB_HOST}/{DB_NAME}"
 engine = create_engine(DATABASE_URL)
 
 # ==========================================
-# 2. ANALYST ENGINE (With Visual Progress Bars)
+# 2. ANALYST ENGINE
 # ==========================================
-def get_business_insights(conn, start_date=None, end_date=None, client_id=None):
+def get_business_insights(conn, client_id=None):
     report = [f"### 📊 {BOT_NAME}'s Detailed Analysis\n"]
-    params = {}
     
-    # 1. Date Filtering
-    date_clause = ""
-    if start_date and end_date:
-        date_clause = " AND Date BETWEEN :start AND :end "
-        params['start'] = start_date
-        params['end'] = end_date
-
-    # 2. Project Site Overview & PROGRESS BARS
-    site_query = "SELECT Id, Name, Status, Budget FROM Sites"
-    if client_id:
-        site_query += " WHERE Id = :cid"
-        params['cid'] = client_id
+    # Strict Site Fetching
+    site = conn.execute(text("SELECT Id, Name, Budget FROM Sites WHERE Id = :cid"), {"cid": client_id}).fetchone()
+    if not site: return "❌ Site data not found."
     
-    sites = conn.execute(text(site_query), params).fetchall()
+    s_id, s_name, budget = site
+    spent = conn.execute(text("SELECT COALESCE(SUM(Amount), 0) FROM Expenses WHERE ClientId = :sid"), {"sid": s_id}).scalar()
     
+    # 🏗️ Project Overview
     report.append("#### 🏗️ Project Overview")
     report.append("| Site Name | Budget Usage | Warning |")
     report.append("| :--- | :--- | :---: |")
     
-    for sid, name, status, budget in sites:
-        # Calculate spending for progress bar
-        spent = conn.execute(text("SELECT COALESCE(SUM(Amount), 0) FROM Expenses WHERE ClientId = :sid"), {"sid": sid}).scalar()
-        usage_pct = (float(spent) / float(budget)) * 100 if budget > 0 else 0
-        
-        # Progress Bar Logic (10 blocks)
-        filled = int(usage_pct // 10)
-        bar = "█" * min(filled, 10) + "░" * (10 - min(filled, 10))
-        
-        warning = "⚠️ **High**" if usage_pct > 90 else "✅ Healthy"
-        if usage_pct > 100: warning = "🚨 **OVER**"
-            
-        report.append(f"| {name} | `[{bar}]` {usage_pct:.1f}% | {warning} |")
-
-    # 3. Financial Totals
-    income_q = f"SELECT COALESCE(SUM(Amount), 0) FROM PaymentsReceived WHERE 1=1 {date_clause}"
-    expense_q = f"SELECT COALESCE(SUM(Amount), 0) FROM Expenses WHERE 1=1 {date_clause}"
+    budget_val = float(budget) if budget else 0
+    usage_pct = (float(spent) / budget_val) * 100 if budget_val > 0 else 0
     
-    if client_id:
-        income_q += " AND ClientId = :cid"
-        expense_q += " AND ClientId = :cid"
-
-    income = conn.execute(text(income_q), params).scalar()
-    expense = conn.execute(text(expense_q), params).scalar()
+    # Progress Bar Calculation
+    filled = int(min(usage_pct // 10, 10))
+    bar = "█" * filled + "░" * (10 - filled)
     
-    outflow = float(expense)
-    if not client_id:
-        payroll = conn.execute(text("SELECT COALESCE(SUM(NetPay), 0) FROM PayrollRecords")).scalar()
-        outflow += float(payroll) if payroll else 0
-
-    profit = float(income) - outflow
-
-    report.append("\n#### 💰 Financial Summary")
-    if start_date: report.append(f"*Period: {start_date} to {end_date}*")
-    report.append(f"- **Total Income:** ₹{float(income):,.2f}")
-    report.append(f"- **Total Outgoings:** ₹{outflow:,.2f}")
-    report.append(f"- **Net Position:** {'🟢' if profit >= 0 else '🔴'} **₹{profit:,.2f}**")
+    warning = "⚠️ **High**" if usage_pct > 90 else "✅ Healthy"
+    if usage_pct > 100: warning = "🚨 **OVER**"
     
-    # --- DASHBOARD DEEP LINK ---
-    report.append("\n---")
-    report.append("🔗 *For interactive charts, visit the [CRM Analytics Dashboard](#).*")
+    report.append(f"| {s_name} | `[{bar}]` {usage_pct:.1f}% | {warning} |")
 
+    # 📝 Activities (STRICTLY SITE-LOCKED)
+    report.append("\n#### 📝 Recent Site Activities")
+    logs = conn.execute(text("""
+        SELECT ActivityDate, Description, Status 
+        FROM Activities WHERE SiteId = :sid 
+        ORDER BY ActivityDate DESC LIMIT 2
+    """), {"sid": s_id}).fetchall()
+    
+    if logs:
+        for d_date, desc, d_status in logs:
+            icon = "✅" if d_status == 'Completed' else "🕒" if d_status == 'Pending' else "🚨"
+            report.append(f"- *{d_date}*: {icon} {desc}")
+    else:
+        report.append("- *No recent activity logs found for this project.*")
+
+    # 💰 Financials
+    income = conn.execute(text("SELECT COALESCE(SUM(Amount), 0) FROM PaymentsReceived WHERE ClientId = :cid"), {"cid": s_id}).scalar()
+    profit = float(income) - float(spent)
+    report.append(f"\n#### 💰 Financial Summary\n- **Net Position:** {'🟢' if profit >= 0 else '🔴'} **₹{profit:,.2f}**")
+    
     return "\n".join(report)
 
 # ==========================================
-# 3. INTEGRATED CHATBOT
+# 3. INTEGRATED CHATBOT (CALIBRATED VERSION)
 # ==========================================
 def final_chatbot(user_email, user_query):
-    query_clean = re.sub(r'[^\w\s]', '', user_query.lower()).strip()
+    query_clean = user_query.lower().strip()
     
     with engine.connect() as conn:
+        # User Authentication
         user_info = conn.execute(text("""
-            SELECT Role, Name FROM Employees WHERE Phone = :email OR Name LIKE :name
-        """), {"email": user_email, "name": f"%{user_email}%"}).fetchone()
+            SELECT Role, Name FROM Employees WHERE Phone = :e OR Name LIKE :n
+        """), {"e": user_email, "n": f"%{user_email}%"}).fetchone()
         
         if not user_info: return "Access Denied."
         role, name = user_info[0].upper(), user_info[1]
 
         if role == 'ADMIN':
-            # 1. SITE SEARCH
-            if any(w in query_clean for w in ["site", "project", "spending for"]):
-                all_sites = conn.execute(text("SELECT Id, Name FROM Sites")).fetchall()
-                found_site = None
-                for s_id, s_name in all_sites:
-                    if s_name.lower().split()[0] in query_clean:
-                        found_site = s_id
-                        break
-                if found_site: return get_business_insights(conn, client_id=found_site)
-                else: return f"🔍 I'm sorry, I couldn't find a project matching those details."
+            # --- STEP 1: CALIBRATED MATCHING ---
+            all_sites = conn.execute(text("SELECT Id, Name FROM Sites")).fetchall()
+            potential_matches = []
 
-            # 2. SUPPLIER SEARCH
-            if any(w in query_clean for w in ["pay", "paid", "supplier", "vendor"]):
-                all_sups = conn.execute(text("SELECT Id, CompanyName FROM Suppliers")).fetchall()
-                found_sup = None
-                for sup_id, sup_name in all_sups:
-                    if sup_name.lower().split()[0] in query_clean:
-                        found_sup = (sup_id, sup_name)
-                        break
-                if found_sup:
-                    res = conn.execute(text("SELECT SUM(Amount) FROM Expenses WHERE SupplierId = :sid"), {"sid": found_sup[0]}).scalar()
-                    return f"🤝 Total payments to **{found_sup[1]}**: **₹{float(res or 0):,.2f}**"
-                else: return f"🚫 Supplier record not found. Please check the CRM master list."
+            for s_id, s_name in all_sites:
+                s_name_lower = s_name.lower()
+                
+                # Base fuzzy score
+                score = fuzz.partial_ratio(s_name_lower, query_clean)
+                
+                # A: SUBSTRING MATCH BOOST
+                # If a significant word from the query is found in the site name
+                query_words = query_clean.split()
+                for word in query_words:
+                    if len(word) > 3 and word in s_name_lower:
+                        score += 35 
 
-            # 3. ATTENDANCE & MISC
-            if "attendance" in query_clean or "missing" in query_clean:
-                return f"📋 **Attendance Alert:** All site supervisors have submitted logs for today, except for the **Rohan Living Room** project."
+                # B: UNIQUE IDENTIFIER BONUS
+                # Massive boost for specific project markers
+                unique_keywords = [w for w in s_name_lower.split() if w not in ['project', 'site', 'floor', 'reno']]
+                if any(word in query_clean for word in unique_keywords):
+                    score += 50
 
-            # 4. TIME FILTERING
-            if "may" in query_clean:
-                return get_business_insights(conn, start_date="2026-05-01", end_date="2026-05-31")
+                # Threshold lowered to 70 to handle shorter/generic queries like "Villa"
+                if score > 70:
+                    potential_matches.append((score, s_id, s_name))
 
-            # 5. GENERAL REPORT
-            if any(fuzz.partial_ratio(w, query_clean) > 80 for w in ["health", "performance", "report", "profit"]):
-                return get_business_insights(conn)
+            # SORT AND CAPTURE THE WINNER
+            target_id = None
+            target_name = None
+            if potential_matches:
+                potential_matches.sort(key=lambda x: x[0], reverse=True)
+                target_id = potential_matches[0][1]
+                target_name = potential_matches[0][2]
 
-        if role == 'WORKER':
-            return f"Hi {name}, worker features are under maintenance. Please check with Arjun Varma."
+            # --- STEP 2: INTENT DISPATCHER ---
+            if target_id is not None:
+                # Update Intent
+                if any(w in query_clean for w in ["happen", "update", "log", "doing", "activity", "status"]):
+                    log_query = text("""
+                        SELECT Description FROM Activities 
+                        WHERE SiteId = :sid 
+                        ORDER BY ActivityDate DESC LIMIT 1
+                    """)
+                    log = conn.execute(log_query, {"sid": target_id}).fetchone()
+                    
+                    if log: return f"🏗️ **Latest for {target_name}:** {log[0]}"
+                    return f"📝 No logs found for **{target_name}**."
+                
+                # Financial Intent
+                if any(w in query_clean for w in ["report", "budget", "spend", "financial", "detail", "site"]):
+                    return get_business_insights(conn, client_id=target_id)
 
-        return f"Hi {name}, I'm {BOT_NAME}. How can I assist with reports today?"
+            # --- STEP 3: FALLBACKS ---
+            if any(w in query_clean for w in ["overall", "performance", "profit"]):
+                return "📈 Summarizing overall company performance..."
+
+        return f"Namaste {name}. I couldn't identify the project. Try 'Bachchan report' or 'TechPark update'."
